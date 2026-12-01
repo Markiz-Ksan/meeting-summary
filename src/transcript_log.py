@@ -39,18 +39,20 @@ class TranscriptLog:
         if not content.startswith('Расшифровка встречи\n') or start is None:
             raise ValueError('Неизвестный формат существующей расшифровки')
         audio_anchor = re.search(r'^Начало аудиозаписи \(00:00:00\): (.+)$', content, re.M)
-        day = datetime.fromisoformat(audio_anchor.group(1) if audio_anchor else start.group(1)).date()
+        # Compare the first clock row against the session start as well. If the
+        # first words came after midnight, there is no earlier row to mark it.
+        previous = datetime.fromisoformat(audio_anchor.group(1) if audio_anchor else start.group(1)).replace(tzinfo=None)
+        day = previous.date()
         rows = list(re.finditer(r'^\[(\d{2}:\d{2}:\d{2})\] (.*)$', content, re.M))
         self.header = content[:rows[0].start()] if rows else content
         metadata = re.search(r'^Последний сохранённый фрагмент: (.+?) · .+? · метка ([0-9.eE+\-]+)$', self.header, re.M)
         if metadata:
             self.last_request = {'request_id': json.loads(metadata.group(1)), 'timestamp': float(metadata.group(2))}
             self.header = self.header[:metadata.start()]
-        previous = None
         for row in rows:
             clock = datetime.strptime(row.group(1), '%H:%M:%S').time()
             stamp = datetime.combine(day, clock)
-            if previous is not None and (previous-stamp).total_seconds() > 43200:
+            if (previous-stamp).total_seconds() > 43200:
                 day += timedelta(days=1)
                 stamp = datetime.combine(day, clock)
             previous = stamp

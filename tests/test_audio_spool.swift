@@ -73,6 +73,7 @@ private func exercise(_ name: String, feed: (AudioSpool) -> Void,
     }
 
     private static func run() throws {
+        try checkTimestampDiscontinuities()
         try checkCleanupFailureAndRetry(permissions: 0o500)
         try checkCleanupFailureAndRetry(permissions: 0o000)
         try checkSidecarOnlyCleanup()
@@ -144,7 +145,36 @@ private func exercise(_ name: String, feed: (AudioSpool) -> Void,
         }, verify: { chunks in
             try require(chunks.count == 1, "exact boundary: overlap was emitted twice")
         })
-        print("PASS all 5 AudioSpool tests")
+        print("PASS AudioSpool checks")
+    }
+
+    private static func checkTimestampDiscontinuities() throws {
+        let base = 1_700_000_000.0
+        let rate = 48_000.0
+        let fragment = 144_000
+        let first = signal(start: 0, count: fragment)
+        let second = signal(start: fragment, count: fragment)
+
+        try exercise("timestamp gap flushes the old tail", feed: { spool in
+            spool.add(first, rate: rate, timestamp: base + 3)
+            spool.add(second, rate: rate, timestamp: base + 63)
+        }, verify: { chunks in
+            try require(chunks.map(\.timestamp) == [base + 3, base + 63], "gap: both fragments need their original end time")
+            try require(chunks.map(\.duration) == [3, 3], "gap: both fragments need their original duration")
+            let samples = try chunks.map { try read($0).samples }
+            try require(samples == [first, second], "gap: samples crossed the discontinuity")
+        })
+
+        try exercise("gap drops stale overlap and keeps rounded contiguous blocks", feed: { spool in
+            spool.add(first + second, rate: rate, timestamp: base + 6)
+            spool.add(second, rate: rate, timestamp: base + 63)
+            spool.add(first, rate: rate, timestamp: (base + 66).nextUp)
+        }, verify: { chunks in
+            try require(chunks.map(\.timestamp) == [base + 6, (base + 66).nextUp], "gap: duplicate overlap or a split due to rounding")
+            try require(chunks.map(\.duration) == [6, 6], "gap: stale overlap reached the next chunk")
+            let samples = try chunks.map { try read($0).samples }
+            try require(samples == [first + second, second + first], "gap: overlap or clock rounding altered the signal")
+        })
     }
 
     private static func checkCleanupFailureAndRetry(permissions: Int) throws {
@@ -197,19 +227,20 @@ private func exercise(_ name: String, feed: (AudioSpool) -> Void,
         spool.onChunk = { chunks.append($0) }; spool.onError = { failures.append($0) }
         spool.add([Float](repeating: 0.25, count: 288_000), rate: 48_000, timestamp: 106)
         spool.add([Float](repeating: 0, count: 288_000), rate: 48_000, timestamp: 112)
-        spool.add([Float](repeating: -0.5, count: 54_000), rate: 48_000, timestamp: 113.125)
+        // The last packet starts one second after the preceding packet ended.
+        spool.add([Float](repeating: -0.5, count: 54_000), rate: 48_000, timestamp: 114.125)
         spool.finish { finished = true }
         let deadline = Date().addingTimeInterval(10)
         while !finished && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
         try require(finished && failures.isEmpty && !chunks.isEmpty, "Recording/spool did not drain successfully")
         for chunk in chunks { try chunk.acknowledge() }
-        let permanent = try read(AudioChunk(id: 0, path: archive, timestamp: 113.125, duration: 13.125))
-        try require(permanent.samples.count == 630_000, "ASR overlap/silence filtering altered permanent recording duration")
+        let permanent = try read(AudioChunk(id: 0, path: archive, timestamp: 114.125, duration: 14.125))
+        try require(permanent.samples.count == 678_000, "ASR overlap/silence filtering altered permanent recording duration")
         try require(permanent.samples[0..<288_000].allSatisfy { $0 == 0.25 }, "Permanent first signal corrupted")
-        try require(permanent.samples[288_000..<576_000].allSatisfy { $0 == 0 }, "Permanent silence removed")
-        try require(permanent.samples[576_000...].allSatisfy { $0 == -0.5 }, "Permanent partial tail lost")
+        try require(permanent.samples[288_000..<624_000].allSatisfy { $0 == 0 }, "Permanent silence or timestamp gap removed")
+        try require(permanent.samples[624_000...].allSatisfy { $0 == -0.5 }, "Permanent partial tail lost")
         let remaining = try fm.contentsOfDirectory(at: queue, includingPropertiesForKeys: nil)
         try require(remaining.isEmpty, "ACK left temporary audio")
-        print("PASS permanent recording survives all ASR ACKs, keeps silence and tail without overlap duplication")
+        print("PASS permanent recording survives ASR ACKs and keeps silence, timestamp gap and tail")
     }
 }

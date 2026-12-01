@@ -66,14 +66,34 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertFalse(any(e['event']=='result' for e in events))
 
     def test_summary_result_has_source_timestamp_and_identity(self):
-        engine = SimpleNamespace(summarize=lambda text: '• ' + text, mx=SimpleNamespace(get_active_memory=lambda: 0))
+        engine = SimpleNamespace(summarize=lambda text, **kwargs: '• ' + text, mx=SimpleNamespace(get_active_memory=lambda: 0))
         events = self.run_worker('summarize', {'text': 'Срок пока не утверждён.', 'timestamp': 400, 'request_id': 8}, engine)
         self.assertEqual(events[-1]['summary'], '• Срок пока не утверждён.')
         self.assertEqual(events[-1]['context_timestamp'], 400)
         self.assertEqual(events[-1]['request_id'], 8)
 
+    def test_summary_logs_load_draft_and_revision_without_logging_source(self):
+        source = 'Встреча в пятницу.'
+        engine = worker.Engine.__new__(worker.Engine)
+        engine.model = engine.sampler = None
+        engine.tokenizer = SimpleNamespace(apply_chat_template=lambda *args, **kwargs: 'synthetic prompt')
+        engine.mx = SimpleNamespace(get_active_memory=lambda: 0, clear_cache=lambda: None)
+        drafts = iter(['invalid first draft', json.dumps([{'summary': source, 'evidence': source}])])
+        library = SimpleNamespace(generate=lambda *args, **kwargs: next(drafts))
+        with patch.dict(sys.modules, {'mlx_lm': library}):
+            events = self.run_worker('summarize', {'text': source, 'timestamp': 400, 'request_id': 8}, engine)
+        phases = [event for event in events if event['event'] == 'summary_phase']
+        self.assertEqual([(event['phase'], event['state']) for event in phases], [
+            ('model_load', 'begin'), ('model_load', 'end'),
+            ('draft', 'begin'), ('draft', 'end'), ('revision', 'begin'), ('revision', 'end'),
+        ])
+        self.assertEqual([event['request_id'] for event in phases[2:]], [8] * 4)
+        self.assertTrue(all(event['seconds'] >= 0 for event in phases if event['state'] == 'end'))
+        self.assertNotIn(source, json.dumps(phases, ensure_ascii=False))
+        self.assertEqual(events[-1]['summary'], '• ' + source)
+
     def test_invalid_summary_keeps_worker_alive_and_preserves_request_identity(self):
-        def reject(text): raise ValueError('Unsupported evidence')
+        def reject(text, **kwargs): raise ValueError('Unsupported evidence')
         engine = SimpleNamespace(summarize=reject, mx=SimpleNamespace(get_active_memory=lambda:0))
         events = self.run_worker('summarize', {'text':'Решение не принято.', 'timestamp':400, 'request_id':8}, engine)
         self.assertEqual(events[-1]['event'], 'result')
@@ -95,7 +115,7 @@ class WorkerProtocolTests(unittest.TestCase):
         engine.model = engine.tokenizer = engine.sampler = None
         engine.mx = SimpleNamespace(clear_cache=lambda: None)
         captured = []
-        def summarize(model, tokenizer, text, sampler):
+        def summarize(model, tokenizer, text, sampler, **kwargs):
             captured.append(text)
             return '• Содержательная сводка последних реплик.'
         with patch('summary_writer.write_summary', side_effect=summarize):

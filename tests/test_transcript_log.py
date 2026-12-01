@@ -64,7 +64,7 @@ class TranscriptRestartTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'session.txt'
             base = datetime(2026,11,4,12,0,0).timestamp()
-            log = TranscriptLog(path)
+            log = TranscriptLog(path, audio_started_at=base)
             log.update('Первая реплика. Вторая реплика.',base+45,45,request_id=8,
                        segments=[(base+2,'Первая реплика.'),(base+32,'Вторая реплика.')])
             self.assertIn('[12:00:02] Первая реплика.',path.read_text())
@@ -134,8 +134,33 @@ class TranscriptRestartTests(unittest.TestCase):
             restored = TranscriptLog(path,resume=True)
             self.assertEqual(restored.history.entries[1][0]-restored.history.entries[0][0],8)
 
-if __name__ == '__main__':
-    unittest.main()
+    def test_resume_when_first_utterance_is_after_midnight(self):
+        from datetime import datetime
+        started = datetime(2026, 11, 4, 23, 59, 55).timestamp()
+        first = started + 12
+        first_text = 'Первая реплика.'
+        for with_wav_anchor in (False, True):
+            with self.subTest(with_wav_anchor=with_wav_anchor), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / 'session.txt'
+                audio = Path(directory) / 'session.wav' if with_wav_anchor else None
+                original = TranscriptLog(path, audio_path=audio, audio_started_at=started)
+                original.update(first_text, first + 2, 6, request_id=1, segments=[(first, first_text)])
+                if with_wav_anchor:
+                    # Older logs could use the worker start as the ordinary date.
+                    content = path.read_text().replace('Начало: 2026-11-04', 'Начало: 2026-11-05')
+                    path.write_text(content)
+                before = path.read_bytes()
+
+                restored = TranscriptLog(path, resume=True)
+                self.assertEqual(restored.history.entries, [(first, first_text)])
+                self.assertTrue(restored.was_committed(1, first + 2))
+                self.assertEqual(path.read_bytes(), before)
+
+                next_text = 'Следующая реплика.'
+                restored.update(next_text, first + 8, 6, request_id=2, segments=[(first + 7, next_text)])
+                again = TranscriptLog(path, resume=True)
+                self.assertEqual(again.history.entries, [(first, first_text), (first + 7, next_text)])
+                self.assertTrue(again.was_committed(2, first + 8))
 
 class RecordingStartDateTests(unittest.TestCase):
     def test_worker_starting_after_midnight_uses_recording_start_day(self):
@@ -154,3 +179,7 @@ class RecordingStartDateTests(unittest.TestCase):
             restored=TranscriptLog(path,resume=True)
             self.assertEqual([stamp for stamp,_ in restored.history.entries],[started+1,started+4])
             self.assertEqual(log.header.splitlines()[1][:18],'Начало: 2026-11-04')
+
+
+if __name__ == '__main__':
+    unittest.main()

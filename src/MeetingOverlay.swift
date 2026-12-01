@@ -133,6 +133,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
     var recordingStartedAt: Double?
     var summaryInFlight: (id: Int, timestamp: Double)?
     var latestContext: (text: String, timestamp: Double, id: Int)?
+    var latestSpeechChunkID = 0
+    var summaryRecoveryAfterChunkID: Int?
     var lastSubmittedContext = ""
     var asrSentAt = Date.distantPast
     var summarySentAt = Date.distantPast
@@ -238,6 +240,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
             let item = NSMenuItem(title: name, action: action, keyEquivalent: action == #selector(previewOverlay) ? "p" : ""); item.target = self; menu.addItem(item)
         }
         menu.addItem(.separator())
+        if let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String {
+            let buildItem = NSMenuItem(title: "Сборка \(build)", action: nil, keyEquivalent: "")
+            buildItem.isEnabled = false
+            menu.addItem(buildItem)
+        }
         let quitItem = NSMenuItem(title: "Завершить", action: #selector(quit), keyEquivalent: "q")
         quitItem.target = self; menu.addItem(quitItem)
         menu.delegate = self; statusItem.menu = menu
@@ -350,8 +357,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
     }
     func refreshFreshness() {
         let labels = freshness.labels(now: Date(), preview: preview)
-        speechAgeLine.title = labels.speech; summaryAgeLine.title = labels.summary
-        statusItem?.button?.toolTip = statusText + "\n" + labels.speech + "\n" + labels.summary
+        speechAgeLine.title = labels.speech
+        summaryAgeLine.title = summaryRecoveryAfterChunkID == nil ? labels.summary : labels.summary + " · пауза после сбоя"
+        statusItem?.button?.toolTip = statusText + "\n" + speechAgeLine.title + "\n" + summaryAgeLine.title
     }
     func presentSummary(_ text: String) {
         if text.isEmpty { freshness.clearDisplayed(); refreshFreshness() }
@@ -463,6 +471,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
         guard runtimeReady else { prepareRuntime { [weak self] in self?.begin() }; return }
         do { try recoverRenameJournals() }
         catch { statusText = "Не удалось восстановить имена сохранённой записи: \(error.localizedDescription)"; return }
+        latestSpeechChunkID = 0; summaryRecoveryAfterChunkID = nil
         freshness.reset(); refreshFreshness()
         preview = false; showPanel(); generation = UUID()
         running = true; ready = false; draining = false; captureDrained = false; preservePending = false
@@ -530,21 +539,28 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
         catch { workerFailed(mode, reason: error.localizedDescription) }
     }
     func terminalWorker(_ mode: String, reason: String) {
-        watchdogs[mode]?.stop()
+        if mode == "transcribe" || draining { watchdogs[mode]?.stop() }
         if mode == "transcribe" {
             asr?.stop(); asr = nil; asrReady = false; inFlight = nil
             failSession("Распознавание остановлено. Фрагменты сохранены; используйте «Дописать сохранённые фрагменты».")
         } else {
             summarizer?.stop(); summarizer = nil; summaryReady = false; summaryInFlight = nil
             if finalizingTitle { finishStop() }
-            else { statusText = "Сводка недоступна · расшифровка продолжает сохраняться" }
+            else if !draining {
+                summaryRecoveryAfterChunkID = latestSpeechChunkID
+                summaryReplay = false
+                lastSubmittedContext = ""
+                statusText = "Сводка на паузе после сбоя · расшифровка сохраняется"
+            }
         }
         diagnostic(["event": "worker_exhausted", "stage": mode, "reason": reason])
     }
     func workerFailed(_ mode: String, reason: String) {
         guard running else { return }
         let action = watchdogs[mode]?.failed(at: MonotonicTime.now)
-        diagnostic(["event": "worker_failure", "stage": mode, "reason": reason])
+        var fields: [String: Any] = ["event": "worker_failure", "stage": mode, "reason": reason]
+        if mode == "summarize", let request = summaryInFlight { fields["id"] = request.id }
+        diagnostic(fields)
         lastError = Date()
         if mode == "transcribe" { asr?.stop(); asr = nil; asrReady = false; inFlight = nil }
         else { summarizer?.stop(); summarizer = nil; summaryReady = false; summaryInFlight = nil; lastSubmittedContext = ""; summaryReplay = true }
@@ -554,6 +570,22 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
     }
     func receive(_ object: [String: Any], mode: String) {
         let event = object["event"] as? String ?? "unknown"
+        if event == "summary_phase" {
+            guard mode == "summarize", let phase = object["phase"] as? String,
+                  ["model_load", "draft", "revision", "brief_fallback"].contains(phase),
+                  let state = object["state"] as? String, state == "begin" || state == "end" else { return }
+            var fields: [String: Any] = ["event": event, "stage": mode, "phase": phase, "state": state]
+            if phase != "model_load" {
+                guard let id = object["request_id"] as? Int, id == summaryInFlight?.id else { return }
+                fields["id"] = id
+            }
+            if state == "end" {
+                guard let seconds = object["seconds"] as? Double, seconds.isFinite, seconds >= 0 else { return }
+                fields["seconds"] = seconds
+            }
+            diagnostic(fields)
+            return
+        }
         diagnostic(["event": event, "stage": mode, "id": object["request_id"] ?? -1,
                     "seconds": object["seconds"] ?? 0, "queue": pending.count,
                     "hasSummary": !(object["summary"] as? String ?? "").isEmpty,
@@ -586,6 +618,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
                     let timestamp = object["context_timestamp"] as? Double ?? chunk.timestamp
                     latestContext = (text, timestamp, chunk.id)
                     if !(object["transcript"] as? String ?? "").isEmpty {
+                        latestSpeechChunkID = chunk.id
                         lastSpeechTimestamp = timestamp
                         freshness.recordSpeech(at: Date(timeIntervalSince1970: timestamp)); refreshFreshness()
                     }
@@ -618,7 +651,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
                 dispatchSummary()
             }
         } else if event == "error" || event == "protocol_error" {
-            workerFailed(mode, reason: object["text"] as? String ?? "Ошибка обмена с обработчиком")
+            let reason = mode == "summarize" ? event : (object["text"] as? String ?? "Ошибка обмена с обработчиком")
+            workerFailed(mode, reason: reason)
         }
     }
     func dispatchAudio() {
@@ -630,8 +664,21 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
         catch { workerFailed("transcribe", reason: error.localizedDescription) }
     }
     func dispatchSummary() {
-        guard running, !draining, summaryReady, summaryInFlight == nil, let context = latestContext,
-              let summarizer else { return }
+        guard running, !draining, let context = latestContext else { return }
+        if let afterChunkID = summaryRecoveryAfterChunkID {
+            let freshSpeech = latestSpeechChunkID > afterChunkID
+                && SummaryRequestPolicy.allows(text: context.text, sourceTimestamp: lastSpeechTimestamp,
+                                               now: Date().timeIntervalSince1970,
+                                               lastRequested: lastSummaryRequest.timeIntervalSince1970,
+                                               lastSubmittedText: "")
+            guard watchdogs["summarize"]?.resumeAfterExhaustion(at: MonotonicTime.now, hasFreshWork: freshSpeech) == true else { return }
+            summaryRecoveryAfterChunkID = nil
+            statusText = "Возобновляю сводку · расшифровка сохраняется"
+            diagnostic(["event": "summary_resume", "id": latestSpeechChunkID])
+            startWorker("summarize")
+            return
+        }
+        guard summaryReady, summaryInFlight == nil, let summarizer else { return }
         guard context.text != summaryAttemptText || MonotonicTime.now >= summaryRetryNotBefore else { return }
         guard summaryReplay || SummaryRequestPolicy.allows(text: context.text, sourceTimestamp: context.timestamp,
                                           now: Date().timeIntervalSince1970,
@@ -720,6 +767,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
         }
         guard !draining else { return }
         draining = true; drainStarted = MonotonicTime.now; captureDrained = false; ready = false
+        summaryRecoveryAfterChunkID = nil
         startButton.title = "Сохранение последних реплик…"; startButton.isEnabled = false
         statusText = "Останавливаю захват · сохраняю последние реплики"
         player?.stop(); player = nil; demo = false; qaRepeat = false
@@ -798,6 +846,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelega
         asr?.stop(); asr = nil; summarizer?.stop(); summarizer = nil
         shutdownUntil = Date().addingTimeInterval(3.5)
         asrReady = false; summaryReady = false; inFlight = nil; summaryInFlight = nil
+        summaryRecoveryAfterChunkID = nil
         tap = nil; spool = nil; pending.removeAll(); refreshSourceMenus()
         if let session, !preserved { try? FileManager.default.removeItem(at: session) }
         session = nil; sessionPair = nil; finalizingTitle = false; titleRequested = false; latestContext = nil; recordingFile = nil; recordingStartedAt = nil

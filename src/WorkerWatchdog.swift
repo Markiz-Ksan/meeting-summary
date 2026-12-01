@@ -18,7 +18,7 @@ struct WorkerWatchdog {
         case exhausted(Failure)
     }
     private enum Phase {
-        case stopped, starting, idle, request(Int), waiting, launchRequested, exhausted
+        case stopped, starting, idle, request(Int), waiting, launchRequested, exhausted(since: TimeInterval)
     }
     private var phase = Phase.stopped
     private var lastProgress: TimeInterval = 0
@@ -34,9 +34,17 @@ struct WorkerWatchdog {
     private let recoveryLimit: TimeInterval = 120
     private let retryDelay: TimeInterval = 1
     private let restartLimit = 3
+    private let recoveryPause: TimeInterval = 60
 
     mutating func reset() { self = WorkerWatchdog() }
     mutating func stop() { phase = .stopped; recoveryAnchor = nil }
+
+    /// Only a caller with new live work may start a separate recovery cycle.
+    mutating func resumeAfterExhaustion(at now: TimeInterval, hasFreshWork: Bool) -> Bool {
+        guard case .exhausted(let since) = phase, hasFreshWork, now - since >= recoveryPause else { return false }
+        reset()
+        return true
+    }
 
     mutating func launched(at now: TimeInterval) {
         phase = .starting
@@ -96,8 +104,8 @@ struct WorkerWatchdog {
             default: recoveryAnchor = now
             }
         }
-        if recoveryExpired(at: now) { return exhaust(.recoveryDeadline) }
-        guard restarts < restartLimit else { return exhaust(.restartLimit) }
+        if recoveryExpired(at: now) { return exhaust(.recoveryDeadline, at: now) }
+        guard restarts < restartLimit else { return exhaust(.restartLimit, at: now) }
         restarts += 1
         retryAt = now + retryDelay
         phase = .waiting
@@ -109,7 +117,7 @@ struct WorkerWatchdog {
         case .stopped, .exhausted: return .none
         default: break
         }
-        if recoveryExpired(at: now) { return exhaust(.recoveryDeadline) }
+        if recoveryExpired(at: now) { return exhaust(.recoveryDeadline, at: now) }
         switch phase {
         case .starting where now - lastProgress >= startupLimit: return .fail(.startup)
         case .request where now - lastProgress >= requestLimit: return .fail(.request)
@@ -123,8 +131,8 @@ struct WorkerWatchdog {
     private func recoveryExpired(at now: TimeInterval) -> Bool {
         recoveryAnchor.map { now - $0 >= recoveryLimit } ?? false
     }
-    private mutating func exhaust(_ reason: Failure) -> Action {
-        phase = .exhausted
+    private mutating func exhaust(_ reason: Failure, at now: TimeInterval) -> Action {
+        phase = .exhausted(since: now)
         return .exhausted(reason)
     }
 }

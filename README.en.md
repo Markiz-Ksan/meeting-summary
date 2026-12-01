@@ -18,7 +18,7 @@ Local transcription and a short conversation summary in a floating window.
 
 Python and dependencies are bundled. First setup downloads models: about 6.6 GB on Mac or 6.8 GB on Linux. Processing then works offline.
 
-**Beta:** build 18 model inference, long meetings and physical 8 GB Macs have not been tested. Transcripts and summaries may contain errors.
+**Beta:** build 19 is available for macOS. Linux remains on build 18. Models and live audio have not been tested in build 19. Transcripts and summaries may contain errors.
 
 [Build](packaging/README.md) · [Privacy](PRIVACY.md) · [Changelog](CHANGELOG.md)
 

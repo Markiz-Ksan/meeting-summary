@@ -3,6 +3,7 @@ import sys
 import unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+import summary_writer
 from summary_writer import write_summary_with, grounded_summary
 
 class ReferenceTests(unittest.TestCase):
@@ -217,6 +218,8 @@ class ReferenceTests(unittest.TestCase):
         raw='[{"summary":"Склад пока не обещает доставку.","sources":[1]}]'
         self.assertEqual(write_summary_with(lambda _:raw,'Склад пока не обещает доставку.'),'• Склад пока не обещает доставку.')
 
+@unittest.skipUnless(hasattr(summary_writer, "preserve_transfer_event"),
+                     "Experimental transfer-event validator is not part of this release")
 class TransferEventGroundingTests(unittest.TestCase):
     def render(self, source, draft):
         return grounded_summary(json.dumps([{'summary': draft, 'evidence': source}], ensure_ascii=False), source)

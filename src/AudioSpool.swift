@@ -39,14 +39,18 @@ final class AudioSpool {
     }
     func add(_ values: [Float], rate: Double, timestamp: Double) {
         queue.async {
-            guard !self.failed, rate > 0 else { return }
+            guard !self.failed, rate > 0, !values.isEmpty else { return }
             do { try self.recording?.append(values, rate: rate, timestamp: timestamp) }
             catch {
                 self.failed = true
                 DispatchQueue.main.async { self.onError?(error) }
                 return
             }
-            if self.rate != rate {
+            let startTime = timestamp - Double(values.count) / rate
+            // Mixer timestamps share a frame clock. Allow rounding of the wall-clock
+            // timestamp, but keep a real gap out of the concatenated ASR samples.
+            let hasGap = !self.samples.isEmpty && startTime - self.endTime > 0.5 / rate
+            if self.rate != rate || hasGap {
                 self.flushTail()
                 self.samples.removeAll(); self.newFrames = 0; self.rate = rate
             }

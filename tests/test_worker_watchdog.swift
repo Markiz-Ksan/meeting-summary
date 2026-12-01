@@ -78,9 +78,35 @@ import Foundation
         expect(!crashes.ready(at: 10_000), "late ready escaped stop")
         expect(!crashes.complete(id: 4, at: 10_000), "late result escaped stop")
 
+        // Rolling summaries may start a new recovery cycle after exhaustion,
+        // but silence and stale work must never keep restarting the model.
+        var summary = WorkerWatchdog()
+        summary.launched(at: 0)
+        _ = summary.ready(at: 1)
+        _ = summary.beginRequest(id: 10, at: 2)
+        expect(summary.poll(at: 47) == .fail(.request), "hung summary ignored")
+        _ = summary.failed(at: 47)
+        expect(summary.poll(at: 48) == .restart, "first summary retry missing")
+        summary.launched(at: 48)
+        _ = summary.ready(at: 49)
+        _ = summary.beginRequest(id: 10, at: 50)
+        expect(summary.poll(at: 122) == .exhausted(.recoveryDeadline), "summary retries exceeded the hard deadline")
+        expect(!summary.complete(id: 10, at: 123), "late summary escaped exhaustion")
+        expect(!summary.resumeAfterExhaustion(at: 181.99, hasFreshWork: true), "summary resumed before the pause elapsed")
+        expect(summary.poll(at: 182) == .none, "summary resumed without fresh work")
+        expect(!summary.resumeAfterExhaustion(at: 182, hasFreshWork: false), "silence resumed exhausted summary")
+        expect(summary.resumeAfterExhaustion(at: 182, hasFreshWork: true), "fresh speech cannot resume exhausted summary")
+        expect(!summary.resumeAfterExhaustion(at: 183, hasFreshWork: true), "same exhaustion was resumed twice")
+        summary.launched(at: 183)
+        expect(summary.ready(at: 184), "resumed summary inherited the expired recovery budget")
+        expect(summary.beginRequest(id: 11, at: 185), "fresh speech was not submitted after resumption")
+        expect(summary.complete(id: 11, at: 186), "new summary was not accepted after resumption")
+        summary.stop()
+        expect(!summary.resumeAfterExhaustion(at: 300, hasFreshWork: true), "stopped summary was resumed")
+
         // A backwards wall clock is irrelevant because only monotonic inputs are used.
         expect(MonotonicTime.now > 0, "monotonic source invalid")
         if failures > 0 { exit(1) }
-        print("PASS: bounded startup/request/recovery, idle silence, correlated progress, crash budget, completion reset and stop")
+        print("PASS: bounded startup/request/recovery, idle silence, correlated progress, crash budget, post-exhaustion resumption and stop")
     }
 }

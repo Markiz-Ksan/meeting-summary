@@ -18,8 +18,14 @@ os.environ['HF_HUB_DISABLE_TELEMETRY'] = '1'
 os.environ['TOKENIZERS_PARALLELISM'] = 'false'
 
 
-def emit(event, **kwargs):
-    print(json.dumps({'event': event, **kwargs}, ensure_ascii=False), flush=True)
+def emit(event, *, stream=None, **kwargs):
+    print(json.dumps({'event': event, **kwargs}, ensure_ascii=False), file=stream, flush=True)
+
+
+def emit_summary_phase(phase, elapsed=None, *, request_id=None, stream=None):
+    timing = {} if elapsed is None else {'seconds': round(elapsed, 3)}
+    emit('summary_phase', stage='summarize', phase=phase, request_id=request_id,
+         state='begin' if elapsed is None else 'end', stream=stream, **timing)
 
 
 def trim_overlap(previous, current):
@@ -104,7 +110,7 @@ class Engine:
                 self.speech.generate(mel)
             mx.clear_cache()
 
-    def summarize(self, text):
+    def summarize(self, text, *, on_generation=None):
         from summary_writer import write_summary
         # Condense the recent transcript, then review the draft against the same source.
         sentences = [s.strip() for s in re.split(r'(?<=[.!?;])\s+|\n+', text) if s.strip()]
@@ -117,7 +123,8 @@ class Engine:
             return ''
         try:
             with contextlib.redirect_stdout(sys.stderr):
-                return write_summary(self.model, self.tokenizer, ' '.join(sentences)[-10000:], self.sampler)
+                return write_summary(self.model, self.tokenizer, ' '.join(sentences)[-10000:], self.sampler,
+                                     on_generation=on_generation)
         finally:
             # Rejected drafts must release unused generation buffers as well.
             # The loaded model remains available for the next context.
@@ -233,6 +240,10 @@ def main():
     parser.add_argument('--resume', action='store_true')
     args = parser.parse_args()
     stage = args.mode
+    protocol_output = sys.stdout
+    startup = time.monotonic()
+    if stage == 'summarize':
+        emit_summary_phase('model_load')
     try:
         session = args.session.resolve(strict=True)
         transcript_log = TranscriptLog(args.transcript_file, resume=args.resume,
@@ -242,6 +253,8 @@ def main():
         emit('error', stage=stage, request_id=None, fatal=True,
              text='Не удалось запустить обработку: ' + str(error)[:250])
         return 1
+    if stage == 'summarize':
+        emit_summary_phase('model_load', time.monotonic() - startup)
     emit('ready', stage=stage)
     for line in sys.stdin:
         path = None
@@ -263,8 +276,11 @@ def main():
                 text = request.get('text', '')
                 if not isinstance(text, str) or len(text) > 200_000:
                     raise ValueError('Недопустимый текст сводки')
+                def report_generation(phase, elapsed):
+                    # Third-party generation output is redirected to stderr.
+                    emit_summary_phase(phase, elapsed, request_id=request_id, stream=protocol_output)
                 started = time.monotonic()
-                result = dict(summary=engine.summarize(text), context_timestamp=timestamp,
+                result = dict(summary=engine.summarize(text, on_generation=report_generation), context_timestamp=timestamp,
                               seconds=round(time.monotonic()-started, 3),
                               memory_mb=round(engine.mx.get_active_memory()/1024**2))
             else:
